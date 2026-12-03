@@ -240,8 +240,13 @@ if (typeof firebase !== 'undefined') {
 
         let syncRenderTimeout = null;
         const requestSyncRender = (section) => {
+            if (window._isClosingPayroll) {
+                console.log("[SYNC] Cierre de nómina en progreso. Re-renderizado diferido.");
+                return;
+            }
             if (syncRenderTimeout) clearTimeout(syncRenderTimeout);
             syncRenderTimeout = setTimeout(() => {
+                if (window._isClosingPayroll) return;
                 if (window.globalState && window.globalState.currentSection === section) {
                     window.renderSection(section);
                 }
@@ -515,8 +520,11 @@ if (typeof firebase !== 'undefined') {
 
     window.savePayrollToHistory = async (snapshot) => {
         try {
-            // Generate a unique ID based on timestamp if it doesn't have one
-            const historyId = snapshot.id ? snapshot.id.toString() : Date.now().toString();
+            // Use deterministic doc ID tied to sourcePayrollId when available to prevent duplicates
+            const safeSourceId = snapshot.sourcePayrollId
+                ? 'run_' + String(snapshot.sourcePayrollId).replace(/[^a-zA-Z0-9_-]/g, '')
+                : null;
+            const historyId = safeSourceId || (snapshot.id ? snapshot.id.toString() : Date.now().toString());
             console.log(`[FIREBASE] Saving payroll run ${historyId} to history collection`);
             await db.collection('history').doc(historyId).set(snapshot);
             return true;
@@ -524,6 +532,173 @@ if (typeof firebase !== 'undefined') {
             console.error("Error saving to history collection:", e);
             return false;
         }
+    };
+
+    // Atomic payroll closing: saves history + removes activePayroll + updates loans & terminations in ONE transaction
+    window.closePayrollAtomically = async ({ targetPayrollId, snapshot, loanUpdates = [], periodEndIso }) => {
+        if (!window.isFirebaseStateLoaded) {
+            throw new Error("El sistema aún está sincronizando datos con la nube. Intente nuevamente en unos segundos.");
+        }
+
+        const safeTargetId = String(targetPayrollId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!safeTargetId) {
+            throw new Error("ID de nómina inválido para el cierre.");
+        }
+
+        const historyDocId = `run_${safeTargetId}`;
+        const normText = (val) => String(val || '').trim().toLowerCase();
+
+        // 1. Pre-scan live history in Firestore to calculate next sequential payrollNumber and catch any pre-existing duplicate
+        const existingHistorySnap = await db.collection('history').get();
+        let maxPayrollNumber = 0;
+        let duplicateDoc = null;
+
+        existingHistorySnap.forEach(doc => {
+            const h = doc.data() || {};
+            const num = parseInt(h.payrollNumber, 10);
+            if (!isNaN(num) && num > maxPayrollNumber) {
+                maxPayrollNumber = num;
+            }
+
+            const sameDocId = doc.id === historyDocId;
+            const sameSourceId = h.sourcePayrollId && String(h.sourcePayrollId) === String(targetPayrollId);
+            const samePeriodAndName =
+                normText(h.payrollName || h.name) === normText(snapshot.payrollName) &&
+                String(h.periodStart || '') === String(snapshot.periodStart || '') &&
+                String(h.periodEnd || '') === String(snapshot.periodEnd || '') &&
+                normText(h.periodType) === normText(snapshot.periodType);
+
+            if (sameDocId || sameSourceId || samePeriodAndName) {
+                duplicateDoc = { docId: doc.id, ...h };
+            }
+        });
+
+        const finalSnapshot = {
+            ...snapshot,
+            sourcePayrollId: String(targetPayrollId),
+            payrollNumber: maxPayrollNumber + 1
+        };
+
+        const globalStateRef = db.collection('payroll').doc('globalState');
+        const historyDocRef = db.collection('history').doc(historyDocId);
+
+        // 2. Execute atomic Firestore transaction across history + globalState
+        const txResult = await db.runTransaction(async (transaction) => {
+            const [gsDoc, histDoc] = await Promise.all([
+                transaction.get(globalStateRef),
+                transaction.get(historyDocRef)
+            ]);
+
+            const cloudData = gsDoc.exists ? (gsDoc.data() || {}) : {};
+            const cloudActive = Array.isArray(cloudData.activePayrolls) ? cloudData.activePayrolls : [];
+            const remainingActive = cloudActive.filter(p => String(p.id) !== String(targetPayrollId));
+            const wasPresentInActive = remainingActive.length !== cloudActive.length;
+
+            // If this payroll already exists in history, never duplicate it or re-deduct loans
+            if (histDoc.exists || duplicateDoc) {
+                const existingNum = histDoc.exists ? histDoc.data().payrollNumber : duplicateDoc.payrollNumber;
+                if (wasPresentInActive) {
+                    transaction.set(globalStateRef, { activePayrolls: remainingActive }, { merge: true });
+                }
+                return {
+                    status: 'already_closed',
+                    existingPayrollNumber: existingNum,
+                    remainingActive
+                };
+            }
+
+            // If the payroll was already removed from activePayrolls by another tab/user, abort cleanly
+            if (!wasPresentInActive) {
+                return {
+                    status: 'already_removed',
+                    remainingActive
+                };
+            }
+
+            // Apply loan balance updates onto fresh cloudData.discounts
+            const nextDiscounts = JSON.parse(JSON.stringify(cloudData.discounts || []));
+            if (Array.isArray(loanUpdates) && loanUpdates.length > 0) {
+                const normName = (n) => (typeof window.normalizeName === 'function')
+                    ? window.normalizeName(n)
+                    : String(n || '').toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+
+                loanUpdates.forEach(upd => {
+                    let targetLoan = nextDiscounts.find(d => d.id && String(d.id) === String(upd.loanId));
+                    if (!targetLoan && upd.fallbackName) {
+                        targetLoan = nextDiscounts.find(d =>
+                            !d.id &&
+                            normName(d.employeeName) === normName(upd.fallbackName) &&
+                            (parseFloat(d.remainingBalance) || 0) > 0
+                        );
+                        if (targetLoan) {
+                            targetLoan.id = upd.loanId;
+                        }
+                    }
+                    if (targetLoan) {
+                        const currentBal = parseFloat(targetLoan.remainingBalance) || 0;
+                        targetLoan.remainingBalance = Math.max(0, currentBal - (parseFloat(upd.amount) || 0)).toFixed(2);
+                    }
+                });
+            }
+
+            // Apply employee terminations onto fresh cloudData.employees
+            const nextEmployees = JSON.parse(JSON.stringify(cloudData.employees || []));
+            if (periodEndIso) {
+                const periodEndObj = new Date(periodEndIso + 'T23:59:59');
+                nextEmployees.forEach(emp => {
+                    if (emp && emp.active !== false && emp.terminationDate) {
+                        const termDate = new Date(emp.terminationDate + 'T00:00:00');
+                        if (termDate <= periodEndObj) {
+                            emp.active = false;
+                        }
+                    }
+                });
+            }
+
+            // Write BOTH history and updated globalState atomically
+            transaction.set(historyDocRef, finalSnapshot);
+            transaction.set(globalStateRef, {
+                activePayrolls: remainingActive,
+                discounts: nextDiscounts,
+                employees: nextEmployees
+            }, { merge: true });
+
+            return {
+                status: 'closed',
+                snapshot: finalSnapshot,
+                remainingActive,
+                nextDiscounts,
+                nextEmployees
+            };
+        });
+
+        // 3. Synchronize local memory and cloud baseline immediately after commit
+        if (window.globalState) {
+            window.globalState.activePayrolls = txResult.remainingActive;
+            if (!window._lastCloudState) window._lastCloudState = {};
+            window._lastCloudState.activePayrolls = JSON.parse(JSON.stringify(txResult.remainingActive));
+
+            if (txResult.status === 'closed') {
+                window.globalState.discounts = txResult.nextDiscounts;
+                window.globalState.employees = txResult.nextEmployees;
+                window._lastCloudState.discounts = JSON.parse(JSON.stringify(txResult.nextDiscounts));
+                window._lastCloudState.employees = JSON.parse(JSON.stringify(txResult.nextEmployees));
+
+                const alreadyInLocalHistory = (window.globalState.payrollHistory || []).some(h =>
+                    (h.sourcePayrollId && String(h.sourcePayrollId) === String(targetPayrollId)) ||
+                    String(h.id) === String(txResult.snapshot.id)
+                );
+                if (!alreadyInLocalHistory) {
+                    window.globalState.payrollHistory = [...(window.globalState.payrollHistory || []), txResult.snapshot];
+                }
+            }
+        }
+
+        if (typeof window.syncToLocalStorage === 'function') {
+            window.syncToLocalStorage();
+        }
+
+        return txResult;
     };
 
     // TEMPORARY: Function to clear all history

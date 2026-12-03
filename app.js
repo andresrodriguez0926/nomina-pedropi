@@ -356,6 +356,10 @@ const initRouter = () => {
 };
 
 window.switchSection = (sectionId) => {
+    if (window._isClosingPayroll) {
+        console.warn('[CLOSING] Navegación bloqueada mientras se completa el cierre de nómina.');
+        return;
+    }
     state.currentSection = sectionId;
 
     // Auto-clear search on critical views to avoid confusion
@@ -3604,6 +3608,32 @@ window.saveBulkLogs = () => {
 };
 
 // --- Module: Closing ---
+const showPayrollClosingOverlay = (payrollName) => {
+    let overlay = document.getElementById('payroll-closing-overlay');
+    if (!overlay) {
+        overlay = document.createElement('div');
+        overlay.id = 'payroll-closing-overlay';
+        overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(15,23,42,0.88);backdrop-filter:blur(4px);color:#fff;display:flex;flex-direction:column;justify-content:center;align-items:center;z-index:999999;text-align:center;padding:24px;';
+        document.body.appendChild(overlay);
+    }
+    overlay.innerHTML = `
+        <i class="fas fa-lock fa-spin" style="font-size:3rem;margin-bottom:20px;color:#3b82f6;"></i>
+        <h2 style="margin:0;font-size:1.5rem;font-weight:600;">Cerrando nómina...</h2>
+        <p style="margin-top:10px;color:#cbd5e1;font-size:1rem;max-width:460px;">
+            Guardando <strong>${payrollName || 'la nómina'}</strong> en el historial y actualizando el sistema.<br>
+            Por favor espere y <strong>no cambie de pantalla ni cierre esta ventana</strong>.
+        </p>
+    `;
+    overlay.style.display = 'flex';
+};
+
+const hidePayrollClosingOverlay = () => {
+    const overlay = document.getElementById('payroll-closing-overlay');
+    if (overlay) {
+        overlay.remove();
+    }
+};
+
 const renderClosing = (container) => {
     let html = `
             <div class="header-action">
@@ -3652,7 +3682,7 @@ const renderClosing = (container) => {
     }
 
     html += `
-            < div class="mt-5" >
+            <div class="mt-5">
                     <h2 class="mb-4"><i class="fas fa-history"></i> Historial de Nóminas Cerradas</h2>
                     <div class="card">
                         <table class="data-table">
@@ -3690,7 +3720,7 @@ const renderClosing = (container) => {
                             </tbody>
                         </table>
                     </div>
-                </div >
+                </div>
             `;
 
     container.innerHTML = html;
@@ -3699,117 +3729,193 @@ const renderClosing = (container) => {
         const closeBtns = document.querySelectorAll('.close-payroll-btn');
         closeBtns.forEach(btn => {
             btn.onclick = async () => {
+                if (window._isClosingPayroll) return;
+
                 const targetId = btn.getAttribute('data-id');
-                const targetPayroll = state.activePayrolls.find(p => p.id == targetId);
+                const targetPayroll = state.activePayrolls.find(p => String(p.id) === String(targetId));
+                if (!targetPayroll) {
+                    renderSection('closing');
+                    return;
+                }
 
-                if (confirm(`¿Está seguro que desea cerrar la nómina "${targetPayroll.name}"? Los montos calculados se guardarán en el historial para fines de Regalía Pascual.`)) {
-                    try {
-                        const bounds = getPayrollBounds(targetId);
-                        if (!bounds) throw new Error("No se pudierón calcular los límites del periodo.");
+                if (!confirm(`¿Está seguro que desea cerrar la nómina "${targetPayroll.name}"? Los montos calculados se guardarán en el historial para fines de Regalía Pascual.`)) {
+                    return;
+                }
 
-                        const snapshot = {
-                            id: Date.now(),
-                            payrollName: targetPayroll.name || "Nómina sin nombre",
-                            payrollNumber: state.payrollHistory.length > 0 ? Math.max(0, ...state.payrollHistory.map(h => parseInt(h.payrollNumber) || 0)) + 1 : 1,
-                            periodType: targetPayroll.periodType,
-                            periodStart: bounds.min,
-                            periodEnd: bounds.max,
-                            closedAt: new Date().toISOString(),
-                            closedBy: window.globalState.currentUser?.name || 'Desconocido',
-                            dailyLogs: [...(targetPayroll.dailyLogs || [])],
-                            results: window.getVisibleEmployees(targetPayroll.periodType).filter(e => e && e.active !== false).map(emp => {
-                                try {
-                                    const res = calculateEmployeePayrollData(emp, targetPayroll);
-                                    return {
-                                        idNumber: emp.idNumber,
-                                        fullName: `${emp.firstName} ${emp.lastName} `,
-                                        type: emp.type,
-                                        dept: emp.department,
-                                        activity: emp.activity || '-',
-                                        operation: emp.operation || 'Sin Cuenta',
-                                        base: res.base || 0,
-                                        incentives: res.inc || 0,
-                                        overtime: res.ot || 0,
-                                        christmas: res.chr || 0,
-                                        brute: res.brute || 0,
-                                        tss: res.tss || 0,
-                                        isr: res.isr || 0,
-                                        disc: res.disc || 0,
-                                        fixedDisc: res.fixedDisc || 0,
-                                        net: res.net || 0,
-                                        daysPaid: res.daysPaid || 0,
-                                        vacations: res.vacations || 0,
-                                        paymentMethod: emp.paymentMethod || 'cash'
-                                    };
-                                } catch (err) {
-                                    console.error(`Error calculando empleado ${emp.firstName}: `, err);
-                                    throw new Error(`Error en empleado ${emp.firstName} ${emp.lastName}: ${err.message} `);
-                                }
-                            })
-                        };
+                window._isClosingPayroll = true;
+                const allActionBtns = container.querySelectorAll('.close-payroll-btn, .delete-open-payroll-btn');
+                allActionBtns.forEach(b => { b.disabled = true; });
+                btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Cerrando...';
 
-                        // Update Loan Balances and Track History
-                        snapshot.results.forEach(res => {
-                            if (res.disc > 0) {
-                                const empLoans = state.discounts.filter(d => {
-                                    if (d.empReg && res.regNumber) return String(d.empReg) === String(res.regNumber);
-                                    const dName = normalizeName(d.employeeName);
-                                    const resName = normalizeName(res.fullName);
-                                    return dName === resName;
+                const beforeUnloadHandler = (e) => {
+                    e.preventDefault();
+                    e.returnValue = 'El cierre de nómina está en proceso. Por favor espere a que termine.';
+                    return e.returnValue;
+                };
+                window.addEventListener('beforeunload', beforeUnloadHandler);
+                showPayrollClosingOverlay(targetPayroll.name);
+
+                try {
+                    const bounds = getPayrollBounds(targetId);
+                    if (!bounds) throw new Error("No se pudieron calcular los límites del periodo.");
+
+                    const snapshot = {
+                        id: Date.now(),
+                        sourcePayrollId: String(targetPayroll.id),
+                        payrollName: targetPayroll.name || "Nómina sin nombre",
+                        payrollNumber: state.payrollHistory.length > 0 ? Math.max(0, ...state.payrollHistory.map(h => parseInt(h.payrollNumber) || 0)) + 1 : 1,
+                        periodType: targetPayroll.periodType,
+                        periodStart: bounds.min,
+                        periodEnd: bounds.max,
+                        closedAt: new Date().toISOString(),
+                        closedBy: window.globalState.currentUser?.name || 'Desconocido',
+                        dailyLogs: [...(targetPayroll.dailyLogs || [])],
+                        results: window.getVisibleEmployees(targetPayroll.periodType).filter(e => e && e.active !== false).map(emp => {
+                            try {
+                                const res = calculateEmployeePayrollData(emp, targetPayroll);
+                                return {
+                                    idNumber: emp.idNumber,
+                                    fullName: `${emp.firstName} ${emp.lastName} `,
+                                    type: emp.type,
+                                    dept: emp.department,
+                                    activity: emp.activity || '-',
+                                    operation: emp.operation || 'Sin Cuenta',
+                                    base: res.base || 0,
+                                    incentives: res.inc || 0,
+                                    overtime: res.ot || 0,
+                                    christmas: res.chr || 0,
+                                    brute: res.brute || 0,
+                                    tss: res.tss || 0,
+                                    isr: res.isr || 0,
+                                    disc: res.disc || 0,
+                                    fixedDisc: res.fixedDisc || 0,
+                                    net: res.net || 0,
+                                    daysPaid: res.daysPaid || 0,
+                                    vacations: res.vacations || 0,
+                                    paymentMethod: emp.paymentMethod || 'cash'
+                                };
+                            } catch (err) {
+                                console.error(`Error calculando empleado ${emp.firstName}: `, err);
+                                throw new Error(`Error en empleado ${emp.firstName} ${emp.lastName}: ${err.message} `);
+                            }
+                        })
+                    };
+
+                    // Calculate Loan Deductions on a deep clone so local state is never mutated if close fails or aborts
+                    const simulatedDiscounts = JSON.parse(JSON.stringify(state.discounts || []));
+                    const loanUpdates = [];
+                    snapshot.results.forEach(res => {
+                        if (res.disc > 0) {
+                            const empLoans = simulatedDiscounts.filter(d => {
+                                if (d.empReg && res.regNumber) return String(d.empReg) === String(res.regNumber);
+                                const dName = normalizeName(d.employeeName);
+                                const resName = normalizeName(res.fullName);
+                                return dName === resName;
+                            });
+                            let remainingToDeduct = res.disc;
+                            res.loanDeductions = []; // Track which loans were hit
+
+                            for (let loan of empLoans) {
+                                if (remainingToDeduct <= 0.005) break;
+                                const balance = parseFloat(loan.remainingBalance) || 0;
+                                if (balance <= 0) continue;
+
+                                const deductionCap = parseFloat(loan.installment) || balance;
+                                const deduction = Math.min(remainingToDeduct, balance, deductionCap);
+
+                                // Ensure loan has an ID if it's old
+                                if (!loan.id) loan.id = Date.now() + Math.random().toString(36).substr(2, 9);
+
+                                loan.remainingBalance = Math.max(0, balance - deduction).toFixed(2);
+                                remainingToDeduct -= deduction;
+
+                                // Record for history & atomic transaction
+                                res.loanDeductions.push({
+                                    loanId: loan.id,
+                                    amount: deduction
                                 });
-                                let remainingToDeduct = res.disc;
-                                res.loanDeductions = []; // Track which loans were hit
-
-                                for (let loan of empLoans) {
-                                    if (remainingToDeduct <= 0.005) break;
-                                    const balance = parseFloat(loan.remainingBalance) || 0;
-                                    if (balance <= 0) continue;
-
-                                    const deductionCap = parseFloat(loan.installment) || balance;
-                                    const deduction = Math.min(remainingToDeduct, balance, deductionCap);
-
-                                    // Ensure loan has an ID if it's old
-                                    if (!loan.id) loan.id = Date.now() + Math.random().toString(36).substr(2, 9);
-
-                                    loan.remainingBalance = Math.max(0, balance - deduction).toFixed(2);
-                                    remainingToDeduct -= deduction;
-
-                                    // Record for history
-                                    res.loanDeductions.push({
-                                        loanId: loan.id,
-                                        amount: deduction
-                                    });
-                                }
+                                loanUpdates.push({
+                                    loanId: loan.id,
+                                    amount: deduction,
+                                    fallbackName: loan.employeeName
+                                });
                             }
-                        });
-
-                        if (window.savePayrollToHistory) {
-                            await window.savePayrollToHistory(snapshot);
-                        } else {
-                            state.payrollHistory.push(snapshot);
                         }
+                    });
 
-                        // Process terminations: if an employee has a terminationDate <= periodEnd, mark inactive
-                        const periodEndObj = new Date(bounds.max + 'T23:59:59');
-                        state.employees.forEach(emp => {
-                            if (emp.active !== false && emp.terminationDate) {
-                                const termDate = new Date(emp.terminationDate + 'T00:00:00');
-                                if (termDate <= periodEndObj) {
-                                    emp.active = false;
-                                }
-                            }
+                    let closeOutcome = 'closed';
+                    let existingPayrollNumber = null;
+
+                    if (typeof window.closePayrollAtomically === 'function') {
+                        const txResult = await window.closePayrollAtomically({
+                            targetPayrollId: targetId,
+                            snapshot,
+                            loanUpdates,
+                            periodEndIso: bounds.max
                         });
+                        closeOutcome = txResult.status;
+                        existingPayrollNumber = txResult.existingPayrollNumber;
+                    } else {
+                        // Offline / non-Firebase fallback with duplicate check
+                        const normText = (v) => String(v || '').trim().toLowerCase();
+                        const duplicateLocal = (state.payrollHistory || []).find(h =>
+                            (h.sourcePayrollId && String(h.sourcePayrollId) === String(targetId)) ||
+                            (normText(h.payrollName || h.name) === normText(snapshot.payrollName) &&
+                                String(h.periodStart || '') === String(snapshot.periodStart || '') &&
+                                String(h.periodEnd || '') === String(snapshot.periodEnd || '') &&
+                                normText(h.periodType) === normText(snapshot.periodType))
+                        );
 
-                        state.activePayrolls = state.activePayrolls.filter(p => String(p.id) !== String(targetId));
-                        if (window.selectedDailyPayrollId === targetId) window.selectedDailyPayrollId = null;
-
-                        saveState();
-                        renderSection('closing');
-                        alert('Nómina cerrada exitosamente.');
-                    } catch (globalErr) {
-                        console.error("Error crítico al cerrar nómina:", globalErr);
-                        alert("No se pudo cerrar la nómina. Error: " + globalErr.message);
+                        if (duplicateLocal) {
+                            closeOutcome = 'already_closed';
+                            existingPayrollNumber = duplicateLocal.payrollNumber;
+                            state.activePayrolls = state.activePayrolls.filter(p => String(p.id) !== String(targetId));
+                            saveState();
+                        } else {
+                            state.discounts = simulatedDiscounts;
+                            state.payrollHistory.push(snapshot);
+                            const periodEndObj = new Date(bounds.max + 'T23:59:59');
+                            state.employees.forEach(emp => {
+                                if (emp.active !== false && emp.terminationDate) {
+                                    const termDate = new Date(emp.terminationDate + 'T00:00:00');
+                                    if (termDate <= periodEndObj) {
+                                        emp.active = false;
+                                    }
+                                }
+                            });
+                            state.activePayrolls = state.activePayrolls.filter(p => String(p.id) !== String(targetId));
+                            saveState();
+                        }
                     }
+
+                    if (String(window.selectedDailyPayrollId) === String(targetId)) {
+                        window.selectedDailyPayrollId = null;
+                    }
+
+                    window._isClosingPayroll = false;
+                    hidePayrollClosingOverlay();
+                    window.removeEventListener('beforeunload', beforeUnloadHandler);
+
+                    renderSection('closing');
+
+                    if (closeOutcome === 'already_closed') {
+                        alert(`Esta nómina ya había sido cerrada anteriormente en el historial (PN-${existingPayrollNumber || '?'}). Se removió de nóminas abiertas sin duplicar el registro.`);
+                    } else if (closeOutcome === 'already_removed') {
+                        alert('Esta nómina ya había sido cerrada o eliminada en otra sesión.');
+                    } else {
+                        alert('Nómina cerrada exitosamente.');
+                    }
+                } catch (globalErr) {
+                    console.error("Error crítico al cerrar nómina:", globalErr);
+                    window._isClosingPayroll = false;
+                    hidePayrollClosingOverlay();
+                    window.removeEventListener('beforeunload', beforeUnloadHandler);
+                    renderSection('closing');
+                    alert("No se pudo cerrar la nómina. No se guardaron cambios parciales. Error: " + globalErr.message);
+                } finally {
+                    window._isClosingPayroll = false;
+                    hidePayrollClosingOverlay();
+                    window.removeEventListener('beforeunload', beforeUnloadHandler);
                 }
             };
         });
@@ -3817,6 +3923,8 @@ const renderClosing = (container) => {
         const deleteBtns = document.querySelectorAll('.delete-open-payroll-btn');
         deleteBtns.forEach(btn => {
             btn.onclick = () => {
+                if (window._isClosingPayroll) return;
+
                 const targetId = btn.getAttribute('data-id');
                 const targetPayroll = state.activePayrolls.find(p => String(p.id) === String(targetId));
 
