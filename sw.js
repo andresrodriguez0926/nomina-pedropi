@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nomina-app-v15';
+const CACHE_NAME = 'nomina-app-v16';
 const urlsToCache = [
     '/',
     '/index.html',

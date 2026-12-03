@@ -363,7 +363,7 @@ window.switchSection = (sectionId) => {
     state.currentSection = sectionId;
 
     // Auto-clear search on critical views to avoid confusion
-    if (state.globalSearchQuery && (sectionId === 'reports' || sectionId === 'dashboard' || sectionId === 'payroll-entry')) {
+    if (state.globalSearchQuery && (sectionId === 'reports' || sectionId === 'dashboard' || sectionId === 'payroll-entry' || sectionId === 'closing')) {
         state.globalSearchQuery = '';
         const searchInput = document.getElementById('global-search');
         if (searchInput) searchInput.value = '';
@@ -2768,7 +2768,7 @@ window.printManualSheet = (payrollId, deptFilter = 'all') => {
                 <div style="text-align: center; margin-bottom: 15px;">
                     <h2 style="margin: 0; color: black; text-transform: uppercase;">Planilla de Control Manual de Nómina</h2>
                     <h3 style="margin: 3px 0; color: #333; font-weight: 600;">Departamento: ${dept}</h3>
-                    <p style="margin: 3px 0; font-size: 1.1rem; color: black; font-weight: bold;">${run.name}</p>
+                    <p style="margin: 3px 0; font-size: 1.1rem; color: black; font-weight: bold;">${run.payrollName || run.name || 'Sin nombre'}</p>
                     <p style="margin: 0; font-size: 0.9rem; color: #333;">Periodo: ${bounds ? bounds.min + ' al ' + bounds.max : run.startDate}</p>
                 </div>
                 <table style="width: 100%; border-collapse: collapse; font-size: 0.8rem; color: black;">
@@ -3634,6 +3634,167 @@ const hidePayrollClosingOverlay = () => {
     }
 };
 
+const escapeHtmlText = (str) => String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const getPayrollClosingEmployees = (targetPayroll) => {
+    const target = (targetPayroll?.periodType || '').trim().toLowerCase();
+    return (state.employees || []).filter(emp => {
+        if (!emp || emp.active === false) return false;
+        if (!window.hasDepartmentAccess(emp.department)) return false;
+        if (target) {
+            const freq = (emp.payrollFrequency || '').trim().toLowerCase();
+            if (target === 'bisemanal') {
+                return freq === 'bisemanal' || freq === '';
+            }
+            return freq === target;
+        }
+        return true;
+    });
+};
+
+const getPayrollNegativeBalances = (targetPayroll) => {
+    if (!targetPayroll) return [];
+    const employees = getPayrollClosingEmployees(targetPayroll);
+    const negatives = [];
+
+    employees.forEach(emp => {
+        const res = calculateEmployeePayrollData(emp, targetPayroll);
+        const net = parseFloat(res.net) || 0;
+        if (net < -0.005) {
+            const disc = parseFloat(res.disc) || 0;
+            const fixedDisc = parseFloat(res.fixedDisc) || 0;
+            const tss = parseFloat(res.tss) || 0;
+            const isr = parseFloat(res.isr) || 0;
+            const brute = parseFloat(res.brute) || 0;
+
+            let reason = 'Deducciones mayores al salario bruto';
+            if (disc > 0 && fixedDisc > 0) {
+                reason = 'Descuento en nómina y descuento fijo';
+            } else if (disc > 0) {
+                reason = 'Descuento en nómina (préstamo / CxC)';
+            } else if (fixedDisc > 0) {
+                reason = 'Descuento fijo adicional';
+            } else if (isr > 0) {
+                reason = 'Retención de ISR mayor al ingreso';
+            }
+
+            negatives.push({
+                regNumber: emp.regNumber || '-',
+                fullName: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || 'Empleado sin nombre',
+                idNumber: emp.idNumber || '-',
+                dept: emp.department || 'Sin departamento',
+                brute,
+                disc,
+                fixedDisc,
+                totalDisc: disc + fixedDisc,
+                tss,
+                isr,
+                net,
+                reason
+            });
+        }
+    });
+
+    return negatives.sort((a, b) => a.net - b.net);
+};
+
+const showNegativeBalanceBlockingModal = (targetPayroll, negativeEmployees) => {
+    const fmtMoney = (val) => {
+        const num = parseFloat(val) || 0;
+        const absStr = Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        return num < 0 ? `-$${absStr}` : `$${absStr}`;
+    };
+
+    const count = negativeEmployees.length;
+    const rowsHtml = negativeEmployees.map(item => `
+        <tr>
+            <td>${escapeHtmlText(item.regNumber)}</td>
+            <td>
+                <div style="font-weight: 600;">${escapeHtmlText(item.fullName)}</div>
+                <small style="color: var(--text-secondary);">${escapeHtmlText(item.dept)}</small>
+            </td>
+            <td class="td-numeric">${fmtMoney(item.brute)}</td>
+            <td class="td-numeric" style="color: var(--warning);">${fmtMoney(item.totalDisc)}</td>
+            <td class="td-numeric" style="color: var(--danger); font-weight: 700;">${fmtMoney(item.net)}</td>
+            <td><small>${escapeHtmlText(item.reason)}</small></td>
+        </tr>
+    `).join('');
+
+    const bodyHtml = `
+        <div style="background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.45); border-radius: 8px; padding: 14px; margin-bottom: 16px;">
+            <div style="display: flex; align-items: flex-start; gap: 10px;">
+                <i class="fas fa-exclamation-triangle" style="color: var(--danger); font-size: 1.35rem; margin-top: 2px;"></i>
+                <div>
+                    <div style="font-weight: 700; color: #fca5a5; margin-bottom: 4px;">
+                        Cierre de nómina bloqueado por saldo negativo
+                    </div>
+                    <p style="margin: 0; font-size: 0.92rem; line-height: 1.45; color: var(--text-primary);">
+                        No se puede cerrar la nómina <strong>"${escapeHtmlText(targetPayroll?.name || 'Sin nombre')}"</strong> porque
+                        <strong>${count === 1 ? '1 empleado tiene saldo negativo' : `${count} empleados tienen saldo negativo`}</strong>
+                        debido a un descuento en nómina superior a sus ingresos del periodo.
+                    </p>
+                </div>
+            </div>
+        </div>
+
+        <div style="max-height: 290px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px; margin-bottom: 14px;">
+            <table class="data-table" style="margin: 0; font-size: 0.86rem;">
+                <thead>
+                    <tr>
+                        <th>Nº Emp.</th>
+                        <th>Empleado / Depto.</th>
+                        <th class="text-right">Bruto</th>
+                        <th class="text-right">Descuentos</th>
+                        <th class="text-right">Total a Cobrar</th>
+                        <th>Motivo</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${rowsHtml}
+                </tbody>
+            </table>
+        </div>
+
+        <p style="margin: 0; font-size: 0.88rem; color: var(--text-secondary); line-height: 1.45;">
+            <i class="fas fa-info-circle" style="color: var(--accent-color);"></i>
+            Para poder cerrar la nómina, ajuste o pause el descuento del empleado en el módulo <strong>Descuentos</strong>
+            (o el <strong>Descuento Fijo</strong> en la ficha del empleado) o verifique sus registros diarios para que el <strong>Total a Cobrar</strong> no sea negativo.
+        </p>
+    `;
+
+    const currentUser = window.globalState?.currentUser;
+    const canAccessDiscounts = !currentUser || currentUser.role === 'admin' || !currentUser.allowedModules || currentUser.allowedModules.includes('discounts');
+
+    showModal('No se puede cerrar la nómina', bodyHtml, () => {
+        hideModal();
+        if (canAccessDiscounts) {
+            window.switchSection('discounts');
+        }
+    });
+
+    const modalContent = document.querySelector('#modal-container .modal-content');
+    if (modalContent) modalContent.style.maxWidth = '760px';
+
+    const confirmBtn = document.getElementById('modal-confirm-btn');
+    const cancelBtn = document.getElementById('modal-cancel-btn');
+    if (confirmBtn) {
+        if (canAccessDiscounts) {
+            confirmBtn.style.display = '';
+            confirmBtn.innerText = 'Ir a Descuentos';
+        } else {
+            confirmBtn.style.display = 'none';
+        }
+    }
+    if (cancelBtn) {
+        cancelBtn.innerText = 'Entendido';
+    }
+};
+
 const renderClosing = (container) => {
     let html = `
             <div class="header-action">
@@ -3657,20 +3818,41 @@ const renderClosing = (container) => {
         `;
 
         state.activePayrolls.forEach(payroll => {
+            const negativeEmployees = getPayrollNegativeBalances(payroll);
+            const hasNegatives = negativeEmployees.length > 0;
+            const previewNames = negativeEmployees
+                .slice(0, 3)
+                .map(n => `${escapeHtmlText(n.fullName)} (-$${Math.abs(n.net).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`)
+                .join(', ');
+            const extraCount = negativeEmployees.length > 3 ? ` y ${negativeEmployees.length - 3} más` : '';
+
             html += `
-                <div style="border: 1px solid var(--border-color); padding: 15px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; background: rgba(0, 0, 0, 0.2); flex-wrap: wrap; gap: 15px;">
-                    <div>
-                        <h3 style="margin: 0; color: var(--text-main);">${payroll.name}</h3>
-                        <p style="margin: 5px 0 0 0; color: var(--text-light); font-size: 0.9em;">Periodo: ${payroll.periodType} | Inicio: ${payroll.startDate} | Registros: ${payroll.dailyLogs ? payroll.dailyLogs.filter(l => l.status !== 'anulado').length : 0}</p>
+                <div style="border: 1px solid ${hasNegatives ? 'rgba(239, 68, 68, 0.5)' : 'var(--border-color)'}; padding: 15px; border-radius: 8px; background: rgba(0, 0, 0, 0.2);">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px;">
+                        <div>
+                            <h3 style="margin: 0; color: var(--text-main);">${escapeHtmlText(payroll.name)}</h3>
+                            <p style="margin: 5px 0 0 0; color: var(--text-light); font-size: 0.9em;">Periodo: ${escapeHtmlText(payroll.periodType)} | Inicio: ${escapeHtmlText(payroll.startDate)} | Registros: ${payroll.dailyLogs ? payroll.dailyLogs.filter(l => l.status !== 'anulado').length : 0}</p>
+                        </div>
+                        <div style="display: flex; gap: 10px;">
+                            <button class="btn btn-danger close-payroll-btn" data-id="${payroll.id}">
+                                <i class="fas fa-lock"></i> Cerrar Nómina
+                            </button>
+                            <button class="btn btn-secondary delete-open-payroll-btn" data-id="${payroll.id}" style="background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;">
+                                <i class="fas fa-trash-alt"></i> Descartar
+                            </button>
+                        </div>
                     </div>
-                    <div style="display: flex; gap: 10px;">
-                        <button class="btn btn-danger close-payroll-btn" data-id="${payroll.id}">
-                            <i class="fas fa-lock"></i> Cerrar Nómina
-                        </button>
-                        <button class="btn btn-secondary delete-open-payroll-btn" data-id="${payroll.id}" style="background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;">
-                            <i class="fas fa-trash-alt"></i> Descartar
-                        </button>
-                    </div>
+                    ${hasNegatives ? `
+                        <div style="margin-top: 12px; padding: 10px 12px; border-radius: 6px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 0.88rem;">
+                            <div style="color: #fca5a5;">
+                                <i class="fas fa-ban" style="margin-right: 6px; color: var(--danger);"></i>
+                                <strong>No se puede cerrar:</strong> ${negativeEmployees.length === 1 ? '1 empleado tiene' : `${negativeEmployees.length} empleados tienen`} saldo negativo por descuento en nómina (${previewNames}${extraCount}).
+                            </div>
+                            <button type="button" class="btn btn-sm btn-secondary view-negative-balances-btn" data-id="${payroll.id}" style="border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5;">
+                                <i class="fas fa-list"></i> Ver detalle
+                            </button>
+                        </div>
+                    ` : ''}
                 </div>
             `;
         });
@@ -3726,6 +3908,21 @@ const renderClosing = (container) => {
     container.innerHTML = html;
 
     if (state.activePayrolls && state.activePayrolls.length > 0) {
+        const viewNegBtns = document.querySelectorAll('.view-negative-balances-btn');
+        viewNegBtns.forEach(btn => {
+            btn.onclick = () => {
+                const targetId = btn.getAttribute('data-id');
+                const targetPayroll = state.activePayrolls.find(p => String(p.id) === String(targetId));
+                if (!targetPayroll) return;
+                const negativeEmployees = getPayrollNegativeBalances(targetPayroll);
+                if (negativeEmployees.length > 0) {
+                    showNegativeBalanceBlockingModal(targetPayroll, negativeEmployees);
+                } else {
+                    renderSection('closing');
+                }
+            };
+        });
+
         const closeBtns = document.querySelectorAll('.close-payroll-btn');
         closeBtns.forEach(btn => {
             btn.onclick = async () => {
@@ -3735,6 +3932,13 @@ const renderClosing = (container) => {
                 const targetPayroll = state.activePayrolls.find(p => String(p.id) === String(targetId));
                 if (!targetPayroll) {
                     renderSection('closing');
+                    return;
+                }
+
+                // Block closing if any employee has a negative balance due to payroll deductions
+                const negativeEmployees = getPayrollNegativeBalances(targetPayroll);
+                if (negativeEmployees.length > 0) {
+                    showNegativeBalanceBlockingModal(targetPayroll, negativeEmployees);
                     return;
                 }
 
@@ -3770,11 +3974,12 @@ const renderClosing = (container) => {
                         closedAt: new Date().toISOString(),
                         closedBy: window.globalState.currentUser?.name || 'Desconocido',
                         dailyLogs: [...(targetPayroll.dailyLogs || [])],
-                        results: window.getVisibleEmployees(targetPayroll.periodType).filter(e => e && e.active !== false).map(emp => {
+                        results: getPayrollClosingEmployees(targetPayroll).map(emp => {
                             try {
                                 const res = calculateEmployeePayrollData(emp, targetPayroll);
                                 return {
                                     idNumber: emp.idNumber,
+                                    regNumber: emp.regNumber || '',
                                     fullName: `${emp.firstName} ${emp.lastName} `,
                                     type: emp.type,
                                     dept: emp.department,
@@ -3800,6 +4005,15 @@ const renderClosing = (container) => {
                             }
                         })
                     };
+
+                    // Secondary safeguard: never allow closing if any snapshot result has a negative balance
+                    const negativeSnapshotResults = snapshot.results.filter(r => (parseFloat(r.net) || 0) < -0.005);
+                    if (negativeSnapshotResults.length > 0) {
+                        const affectedList = negativeSnapshotResults
+                            .map(r => `${(r.fullName || 'Empleado').trim()} (-$${Math.abs(parseFloat(r.net) || 0).toFixed(2)})`)
+                            .join(', ');
+                        throw new Error(`No se puede cerrar la nómina porque existen empleados con saldo negativo por descuento en nómina: ${affectedList}`);
+                    }
 
                     // Calculate Loan Deductions on a deep clone so local state is never mutated if close fails or aborts
                     const simulatedDiscounts = JSON.parse(JSON.stringify(state.discounts || []));
@@ -5751,7 +5965,7 @@ window.renderTransferReport = (payrollId, filterDepts) => {
         <div class="card mt-4 print-area">
             <h2 style="text-align: center; margin-bottom: 5px;">Reporte de Pagos por Transferencia</h2>
             <p style="text-align: center; font-weight: 500; color: var(--gray); margin-bottom: 20px;">
-                Nómina: ${selectedPayroll.name}
+                Nómina: ${selectedPayroll.payrollName || selectedPayroll.name || 'Sin nombre'}
             </p>
     `;
 
@@ -7091,11 +7305,20 @@ window.quickAddChristmasSalary = (empName) => {
 // --- Utilities ---
 const showModal = (title, bodyHtml, onConfirm) => {
     const modal = document.getElementById('modal-container');
+    const modalContent = modal.querySelector('.modal-content');
+    if (modalContent) modalContent.style.maxWidth = '';
+
     document.getElementById('modal-title').innerText = title;
     document.getElementById('modal-body').innerHTML = bodyHtml;
 
-    document.getElementById('modal-confirm-btn').onclick = onConfirm;
-    document.getElementById('modal-cancel-btn').onclick = hideModal;
+    const confirmBtn = document.getElementById('modal-confirm-btn');
+    const cancelBtn = document.getElementById('modal-cancel-btn');
+    confirmBtn.style.display = '';
+    confirmBtn.innerText = 'Guardar';
+    cancelBtn.innerText = 'Cancelar';
+
+    confirmBtn.onclick = onConfirm;
+    cancelBtn.onclick = hideModal;
     document.querySelector('.close-modal').onclick = hideModal;
 
     modal.classList.remove('hidden');

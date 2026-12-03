@@ -545,6 +545,17 @@ if (typeof firebase !== 'undefined') {
             throw new Error("ID de nómina inválido para el cierre.");
         }
 
+        // Guardrail: reject closing if any employee has a negative net balance
+        const negativeResults = Array.isArray(snapshot?.results)
+            ? snapshot.results.filter(r => (parseFloat(r.net) || 0) < -0.005)
+            : [];
+        if (negativeResults.length > 0) {
+            const affected = negativeResults
+                .map(r => `${(r.fullName || 'Empleado').trim()} (-$${Math.abs(parseFloat(r.net) || 0).toFixed(2)})`)
+                .join(', ');
+            throw new Error(`No se puede cerrar la nómina porque existen empleados con saldo negativo por descuento en nómina: ${affected}`);
+        }
+
         const historyDocId = `run_${safeTargetId}`;
         const normText = (val) => String(val || '').trim().toLowerCase();
 
